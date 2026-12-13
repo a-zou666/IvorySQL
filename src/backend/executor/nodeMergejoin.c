@@ -464,7 +464,7 @@ MJFillOuter(MergeJoinState *node)
 		 */
 		MJ_printf("ExecMergeJoin: returning outer fill tuple\n");
 
-		return ExecProject(node->js.ps.ps_ProjInfo);
+		return ExecProjectJoin(&node->js);
 	}
 	else
 		InstrCountFiltered2(node, 1);
@@ -495,7 +495,7 @@ MJFillInner(MergeJoinState *node)
 		 */
 		MJ_printf("ExecMergeJoin: returning inner fill tuple\n");
 
-		return ExecProject(node->js.ps.ps_ProjInfo);
+		return ExecProjectJoin(&node->js);
 	}
 	else
 		InstrCountFiltered2(node, 1);
@@ -830,7 +830,7 @@ ExecMergeJoin(PlanState *pstate)
 						 */
 						MJ_printf("ExecMergeJoin: returning tuple\n");
 
-						return ExecProject(node->js.ps.ps_ProjInfo);
+						return ExecProjectJoin(&node->js);
 					}
 					else
 						InstrCountFiltered2(node, 1);
@@ -1655,6 +1655,8 @@ ExecReScanMergeJoin(MergeJoinState *node)
 {
 	PlanState  *outerPlan = outerPlanState(node);
 	PlanState  *innerPlan = innerPlanState(node);
+
+	node->js.js_rownum = 0;
 
 	ExecClearTuple(node->mj_MarkedTupleSlot);
 

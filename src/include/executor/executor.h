@@ -524,6 +524,26 @@ ExecProject(ProjectionInfo *projInfo)
 
 	return slot;
 }
+
+/*
+ * Project a joined tuple before advancing its ROWNUM counter, so quals and
+ * projection see the same candidate number.  Rejected tuples do not consume
+ * a number.  Publish the value for expressions evaluated above the join.
+ */
+static inline TupleTableSlot *
+ExecProjectJoin(JoinState *node)
+{
+	TupleTableSlot *slot;
+
+	if (node->js_rownum == PG_INT64_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("ROWNUM is out of range")));
+
+	slot = ExecProject(node->ps.ps_ProjInfo);
+	node->ps.state->es_rownum = ++node->js_rownum;
+	return slot;
+}
 #endif
 
 /*

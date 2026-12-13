@@ -3356,7 +3356,7 @@ ExecEvalNextValueExpr(ExprState *state, ExprEvalStep *op)
 void
 ExecEvalRownum(ExprState *state, ExprEvalStep *op)
 {
-	PlanState  *planstate;
+	PlanState  *planstate = NULL;
 	EState	   *estate = NULL;
 	int64		rownum_value = 1;  /* default */
 
@@ -3369,12 +3369,28 @@ ExecEvalRownum(ExprState *state, ExprEvalStep *op)
 	}
 
 	/*
-	 * Use the estate-level ROWNUM counter.
-	 * When ROWNUM appears in a SELECT list, materialization (handled in
-	 * ExecScanExtended) ensures the value is captured and not re-evaluated.
+	 * Use the estate-level ROWNUM counter for expressions outside joins.
 	 */
 	if (estate && estate->es_rownum > 0)
 		rownum_value = estate->es_rownum;
+
+	/*
+	 * A join's input scans have their own ROWNUM sequence.  When the
+	 * expression belongs to a join node, number the joined tuples instead.
+	 */
+	if (planstate && planstate->plan &&
+		(IsA(planstate->plan, NestLoop) ||
+		 IsA(planstate->plan, HashJoin) ||
+		 IsA(planstate->plan, MergeJoin)))
+	{
+		JoinState  *joinstate = (JoinState *) planstate;
+
+		if (joinstate->js_rownum == PG_INT64_MAX)
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+					 errmsg("ROWNUM is out of range")));
+		rownum_value = joinstate->js_rownum + 1;
+	}
 
 	*op->resvalue = Int64GetDatum(rownum_value);
 	*op->resnull = false;

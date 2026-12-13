@@ -614,7 +614,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 						continue;
 
 					if (otherqual == NULL || ExecQual(otherqual, econtext))
-						return ExecProject(node->js.ps.ps_ProjInfo);
+						return ExecProjectJoin(&node->js);
 					else
 						InstrCountFiltered2(node, 1);
 				}
@@ -641,7 +641,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 					econtext->ecxt_innertuple = node->hj_NullInnerTupleSlot;
 
 					if (otherqual == NULL || ExecQual(otherqual, econtext))
-						return ExecProject(node->js.ps.ps_ProjInfo);
+						return ExecProjectJoin(&node->js);
 					else
 						InstrCountFiltered2(node, 1);
 				}
@@ -675,7 +675,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				econtext->ecxt_outertuple = node->hj_NullOuterTupleSlot;
 
 				if (otherqual == NULL || ExecQual(otherqual, econtext))
-					return ExecProject(node->js.ps.ps_ProjInfo);
+					return ExecProjectJoin(&node->js);
 				else
 					InstrCountFiltered2(node, 1);
 				break;
@@ -705,7 +705,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 					econtext->ecxt_innertuple = node->hj_NullInnerTupleSlot;
 
 					if (otherqual == NULL || ExecQual(otherqual, econtext))
-						return ExecProject(node->js.ps.ps_ProjInfo);
+						return ExecProjectJoin(&node->js);
 					else
 						InstrCountFiltered2(node, 1);
 
@@ -748,7 +748,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 					econtext->ecxt_innertuple = node->hj_HashTupleSlot;
 
 					if (otherqual == NULL || ExecQual(otherqual, econtext))
-						return ExecProject(node->js.ps.ps_ProjInfo);
+						return ExecProjectJoin(&node->js);
 					else
 						InstrCountFiltered2(node, 1);
 
@@ -1652,6 +1652,8 @@ ExecReScanHashJoin(HashJoinState *node)
 {
 	PlanState  *outerPlan = outerPlanState(node);
 	PlanState  *innerPlan = innerPlanState(node);
+
+	node->js.js_rownum = 0;
 
 	/*
 	 * We're always going to rescan the outer rel, so drop the associated

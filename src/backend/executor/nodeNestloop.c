@@ -189,7 +189,7 @@ ExecNestLoop(PlanState *pstate)
 					 */
 					ENL1_printf("qualification succeeded, projecting tuple");
 
-					return ExecProject(node->js.ps.ps_ProjInfo);
+					return ExecProjectJoin(&node->js);
 				}
 				else
 					InstrCountFiltered2(node, 1);
@@ -238,7 +238,7 @@ ExecNestLoop(PlanState *pstate)
 				 */
 				ENL1_printf("qualification succeeded, projecting tuple");
 
-				return ExecProject(node->js.ps.ps_ProjInfo);
+				return ExecProjectJoin(&node->js);
 			}
 			else
 				InstrCountFiltered2(node, 1);
@@ -382,6 +382,8 @@ void
 ExecReScanNestLoop(NestLoopState *node)
 {
 	PlanState  *outerPlan = outerPlanState(node);
+
+	node->js.js_rownum = 0;
 
 	/*
 	 * If outerPlan->chgParam is not null then plan will be automatically
