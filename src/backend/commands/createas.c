@@ -26,9 +26,11 @@
 
 #include "access/heapam.h"
 #include "access/reloptions.h"
+#include "access/sysattr.h"
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_constraint.h"
 #include "catalog/toasting.h"
 #include "commands/createas.h"
 #include "commands/matview.h"
@@ -37,14 +39,18 @@
 #include "commands/view.h"
 #include "executor/execdesc.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/queryjumble.h"
 #include "parser/analyze.h"
+#include "parser/parsetree.h"
 #include "rewrite/rewriteHandler.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/ora_compatible.h"
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
 #include "parser/parse_clause.h"
@@ -63,7 +69,9 @@ typedef struct
 
 /* utility functions for CTAS definition creation */
 static ObjectAddress create_ctas_internal(List *attrList, IntoClause *into);
-static ObjectAddress create_ctas_nodata(List *tlist, IntoClause *into);
+static ObjectAddress create_ctas_nodata(List *tlist, IntoClause *into,
+									   Bitmapset *notnulls);
+static bool ctas_column_is_not_null(Query *query, Node *expr, List *parents);
 
 /* DestReceiver routines for collecting data */
 static void intorel_startup(DestReceiver *self, int operation, TupleDesc typeinfo);
@@ -107,6 +115,15 @@ create_ctas_internal(List *attrList, IntoClause *into)
 	create->tablespacename = into->tableSpaceName;
 	create->if_not_exists = false;
 	create->accessMethod = into->accessMethod;
+
+	/* DefineRelation expects not-null constraints separately from columns. */
+	foreach_ptr(ColumnDef, col, attrList)
+	{
+		if (col->is_not_null)
+			create->nnconstraints =
+				lappend(create->nnconstraints,
+						makeNotNullConstraint(makeString(col->colname)));
+	}
 
 	/*
 	 * Create the relation.  (This will error out if there's an existing view,
@@ -153,7 +170,7 @@ create_ctas_internal(List *attrList, IntoClause *into)
  * the targetlist of the SELECT or view definition.
  */
 static ObjectAddress
-create_ctas_nodata(List *tlist, IntoClause *into)
+create_ctas_nodata(List *tlist, IntoClause *into, Bitmapset *notnulls)
 {
 	List	   *attrList;
 	ListCell   *t,
@@ -187,6 +204,8 @@ create_ctas_nodata(List *tlist, IntoClause *into)
 								exprType((Node *) tle->expr),
 								exprTypmod((Node *) tle->expr),
 								exprCollation((Node *) tle->expr));
+			if (bms_is_member(list_length(attrList) + 1, notnulls))
+				col->is_not_null = true;
 
 			/*
 			 * It's possible that the column is of a collatable type but the
@@ -214,6 +233,133 @@ create_ctas_nodata(List *tlist, IntoClause *into)
 
 	/* Create the relation definition using the ColumnDef list */
 	return create_ctas_internal(attrList, into);
+}
+
+/*
+ * SetCTASNotNullColumns -- identify columns that inherit NOT NULL in Oracle CTAS.
+ *
+ * Do this before rewriting/planning, which can obscure direct references or
+ * simplify expressions into Vars.  Column numbers here exclude junk entries.
+ */
+void
+SetCTASNotNullColumns(CreateTableAsStmt *stmt)
+{
+	Query	   *query = castNode(Query, stmt->query);
+	int			attnum = 0;
+
+	stmt->into->notnulls = NULL;
+	if (compatible_db != ORA_PARSER || stmt->objtype != OBJECT_TABLE ||
+		stmt->is_select_into || query->commandType != CMD_SELECT)
+		return;
+
+	foreach_ptr(TargetEntry, tle, query->targetList)
+	{
+		if (tle->resjunk)
+			continue;
+		attnum++;
+		if (ctas_column_is_not_null(query, (Node *) tle->expr, NIL))
+			stmt->into->notnulls = bms_add_member(stmt->into->notnulls, attnum);
+	}
+}
+
+/* Follow only direct column references, including subqueries and CTEs. */
+static bool
+ctas_column_is_not_null(Query *query, Node *expr, List *parents)
+{
+	Var		   *var;
+	RangeTblEntry *rte;
+	TargetEntry *tle;
+
+	check_stack_depth();
+
+	/* Set operations and grouping sets need not preserve source nullability. */
+	if (query->setOperations || query->groupingSets ||
+		expr == NULL || !IsA(expr, Var))
+		return false;
+	var = (Var *) expr;
+	if (var->varlevelsup != 0 || var->varattno <= InvalidAttrNumber ||
+		!bms_is_empty(var->varnullingrels))
+		return false;
+	rte = rt_fetch(var->varno, query->rtable);
+
+	switch (rte->rtekind)
+	{
+		case RTE_RELATION:
+			{
+				HeapTuple	conTup;
+				Bitmapset  *pkattnos;
+				Oid			constraintOid;
+				bool		is_not_null;
+
+				conTup = findNotNullConstraintAttnum(rte->relid, var->varattno);
+				if (!HeapTupleIsValid(conTup))
+					return false;
+				is_not_null = ((Form_pg_constraint) GETSTRUCT(conTup))->convalidated;
+				heap_freetuple(conTup);
+				if (!is_not_null)
+					return false;
+
+				/*
+				 * Do not copy the implicit NOT NULL of a primary key.  The
+				 * catalog does not distinguish it from an explicit declaration
+				 * on the same column, so exclude all primary-key columns.
+				 */
+				pkattnos = get_primary_key_attnos(rte->relid, true, &constraintOid);
+				is_not_null = !bms_is_member(var->varattno - FirstLowInvalidHeapAttributeNumber,
+											pkattnos);
+				bms_free(pkattnos);
+				return is_not_null;
+			}
+
+		case RTE_SUBQUERY:
+			tle = get_tle_by_resno(rte->subquery->targetList, var->varattno);
+			if (tle == NULL || tle->resjunk)
+				elog(ERROR, "subquery does not have attribute %d", var->varattno);
+			return ctas_column_is_not_null(rte->subquery, (Node *) tle->expr,
+										  lcons(query, list_copy(parents)));
+
+		case RTE_JOIN:
+			return ctas_column_is_not_null(query,
+										  list_nth(rte->joinaliasvars,
+												   var->varattno - 1), parents);
+
+		case RTE_GROUP:
+			return ctas_column_is_not_null(query,
+										  list_nth(rte->groupexprs,
+												   var->varattno - 1), parents);
+
+		case RTE_CTE:
+			{
+				List	   *scope = lcons(query, list_copy(parents));
+				Query	   *ctequery;
+
+				if (rte->self_reference)
+					return false;
+				if (rte->ctelevelsup >= list_length(scope))
+					elog(ERROR, "invalid CTE query level %u", rte->ctelevelsup);
+				ctequery = list_nth(scope, rte->ctelevelsup);
+				foreach_ptr(CommonTableExpr, cte, ctequery->cteList)
+				{
+					if (strcmp(cte->ctename, rte->ctename) == 0)
+					{
+						ctequery = castNode(Query, cte->ctequery);
+						if (ctequery->commandType != CMD_SELECT)
+							return false;
+						tle = get_tle_by_resno(ctequery->targetList, var->varattno);
+						/* SEARCH and CYCLE columns have no source column. */
+						if (tle == NULL || tle->resjunk)
+							return false;
+						return ctas_column_is_not_null(ctequery, (Node *) tle->expr,
+													  list_copy_tail(scope, rte->ctelevelsup));
+					}
+				}
+				elog(ERROR, "could not find CTE %s", rte->ctename);
+				return false;
+			}
+
+		default:
+			return false;
+	}
 }
 
 
@@ -268,6 +414,9 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 	}
 	Assert(query->commandType == CMD_SELECT);
 
+	/* Keep the inference local to Oracle CTAS, including WITH NO DATA. */
+	SetCTASNotNullColumns(stmt);
+
 	/*
 	 * For materialized views, always skip data during table creation, and use
 	 * REFRESH instead (see below).
@@ -286,7 +435,8 @@ ExecCreateTableAs(ParseState *pstate, CreateTableAsStmt *stmt,
 		 * similar to CREATE VIEW.  This avoids dump/restore problems stemming
 		 * from running the planner before all dependencies are set up.
 		 */
-		address = create_ctas_nodata(query->targetList, into);
+		address = create_ctas_nodata(query->targetList, into,
+									 into->notnulls);
 
 		/*
 		 * For materialized views, reuse the REFRESH logic, which locks down
@@ -505,6 +655,8 @@ intorel_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
 							attribute->atttypid,
 							attribute->atttypmod,
 							attribute->attcollation);
+		if (bms_is_member(attnum + 1, into->notnulls))
+			col->is_not_null = true;
 
 		/*
 		 * It's possible that the column is of a collatable type but the

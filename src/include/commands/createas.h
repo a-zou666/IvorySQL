@@ -31,4 +31,6 @@ extern DestReceiver *CreateIntoRelDestReceiver(IntoClause *intoClause);
 
 extern bool CreateTableAsRelExists(CreateTableAsStmt *ctas);
 
+extern void SetCTASNotNullColumns(CreateTableAsStmt *stmt);
+
 #endif							/* CREATEAS_H */

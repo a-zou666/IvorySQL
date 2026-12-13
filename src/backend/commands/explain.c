@@ -431,6 +431,9 @@ ExplainOneUtility(Node *utilityStmt, IntoClause *into, ExplainState *es,
 			return;
 		}
 
+		/* Do the same nullability inference as ordinary CTAS execution. */
+		ctas = copyObject(ctas);
+		SetCTASNotNullColumns(ctas);
 		ctas_query = castNode(Query, copyObject(ctas->query));
 		if (IsQueryIdEnabled())
 			jstate = JumbleQuery(ctas_query);

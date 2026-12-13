@@ -171,6 +171,8 @@ typedef struct IntoClause
 	/* materialized view's SELECT query */
 	struct Query *viewQuery pg_node_attr(query_jumble_ignore);
 	bool		skipData;		/* true for WITH NO DATA */
+	/* Oracle CTAS output columns that inherit NOT NULL (numbered from 1) */
+	Bitmapset  *notnulls pg_node_attr(query_jumble_ignore);
 } IntoClause;
 
 
