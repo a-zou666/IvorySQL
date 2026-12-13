@@ -30,6 +30,7 @@
 #include "postgres.h"
 #include <math.h>
 #include "fmgr.h"
+#include "utils/fmgrprotos.h"
 #include "varatt.h"
 #include "utils/builtins.h"
 #include "utils/formatting.h"
@@ -42,6 +43,8 @@ extern Datum number_binary_float(PG_FUNCTION_ARGS);
 extern Datum number_binary_double(PG_FUNCTION_ARGS);
 
 PG_FUNCTION_INFO_V1(number_bitand);
+PG_FUNCTION_INFO_V1(number_round);
+PG_FUNCTION_INFO_V1(number_trunc);
 PG_FUNCTION_INFO_V1(ora_to_number);
 PG_FUNCTION_INFO_V1(number_nanvl);
 PG_FUNCTION_INFO_V1(binary_float_nanvl);
@@ -51,6 +54,35 @@ PG_FUNCTION_INFO_V1(ora_to_binary_double);
 
 static int ora_to_number_hex_width(text *fmt);
 static Numeric ora_to_number_hex(text *value, int width);
+static Datum number_round_trunc(FunctionCallInfo fcinfo, PGFunction function);
+
+/*
+ * ROUND and TRUNC accept NUMBER scale arguments in Oracle mode.  Convert the
+ * scale with PostgreSQL's numeric-to-int4 conversion, then use the built-in
+ * numeric implementation so its range handling and rounding semantics stay
+ * consistent with round(numeric, integer) and trunc(numeric, integer).
+ */
+static Datum
+number_round_trunc(FunctionCallInfo fcinfo, PGFunction function)
+{
+	Datum		value = PG_GETARG_DATUM(0);
+	Datum		scale = DirectFunctionCall1(numeric_int4,
+									PG_GETARG_DATUM(1));
+
+	return DirectFunctionCall2(function, value, scale);
+}
+
+Datum
+number_round(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_DATUM(number_round_trunc(fcinfo, numeric_round));
+}
+
+Datum
+number_trunc(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_DATUM(number_round_trunc(fcinfo, numeric_trunc));
+}
 
 /*
  * Recognize the hexadecimal number format separately from the shared decimal

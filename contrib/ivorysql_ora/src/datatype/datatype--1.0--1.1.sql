@@ -7,6 +7,17 @@ PARALLEL SAFE
 STRICT
 IMMUTABLE;
 
+/* Accept NUMBER scale arguments without widening NUMBER-to-int4 casts. */
+CREATE FUNCTION sys.round(sys.number, sys.number)
+RETURNS pg_catalog.numeric
+AS 'MODULE_PATHNAME', 'number_round'
+LANGUAGE C PARALLEL SAFE STRICT IMMUTABLE;
+
+CREATE FUNCTION sys.trunc(sys.number, sys.number)
+RETURNS pg_catalog.numeric
+AS 'MODULE_PATHNAME', 'number_trunc'
+LANGUAGE C PARALLEL SAFE STRICT IMMUTABLE;
+
 /*
  * Oracle LIKE relabels CHAR operands to the binary-compatible PG bpchar type.
  * Preserve pattern and escape padding instead of invoking bpchar's trimming
