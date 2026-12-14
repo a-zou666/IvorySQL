@@ -82,9 +82,7 @@
 /*
  * Local definitions
  */
-#define IS_STR_XMLNS(str) ((str != NULL) && (str[0] == 'x') && \
-	(str[1] == 'm') && (str[2] == 'l') && (str[3] == 'n') && \
-	(str[4] == 's') && (str[5] == ':'))
+#define IS_STR_XMLNS(str) ((str != NULL) && (strncmp(str, "xmlns:", 6) == 0))
 
 #define NO_XML_SUPPORT() \
 	ereport(ERROR, \
@@ -117,6 +115,7 @@ static char *right_trim(char *str);
 static char *ivy_trim(char *str);
 static char *ivy_escape_xml(const char *str);
 static xmltype *ivy_stringinfo_to_xmltype(StringInfo buf);
+static void cleanup_xpath_ws(xpath_ws *ws);
 static void cleanup_ws(xpath_ws *ws);
 static xmlXPathObjectPtr ivy_xml_xpath(xpath_ws *ws, text *xpath_expr_text, xmltype *data, char *namespace);
 static xmlXPathObjectPtr ivy_xml_xpath2(xpath_ws *ws, text *xpath_expr_text, xmlDocPtr doc, char *namespace);
@@ -182,7 +181,7 @@ ivy_xml_parser_init(PgXmlStrictness strictness)
  *	clean up after processing the result of using xpath
  */
 static void
-cleanup_ws(xpath_ws *ws)
+cleanup_xpath_ws(xpath_ws *ws)
 {
 	if (ws->xpathobj)
 		xmlXPathFreeObject(ws->xpathobj);
@@ -193,6 +192,12 @@ cleanup_ws(xpath_ws *ws)
 	if (ws->xpathctx)
 		xmlXPathFreeContext(ws->xpathctx);
 	ws->xpathctx = NULL;
+}
+
+static void
+cleanup_ws(xpath_ws *ws)
+{
+	cleanup_xpath_ws(ws);
 	if (ws->doc)
 		xmlFreeDoc(ws->doc);
 	ws->doc = NULL;
@@ -221,8 +226,11 @@ ivy_xml_xpath(xpath_ws *ws, text *xpath_expr_text, xmltype *data, char *namespac
 	len = VARSIZE(data) - VARHDRSZ;
 	xpath_len = VARSIZE_ANY_EXHDR(xpath_expr_text);
 	if (xpath_len == 0)
+	{
+		cleanup_ws(ws);
 		ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 				 errmsg("empty XPath expression")));
+	}
 
 	string = ivy_xmlCharStrndup(datastr, len);
 	xpath_expr = ivy_xmlCharStrndup(VARDATA_ANY(xpath_expr_text), xpath_len);
@@ -318,10 +326,16 @@ ivy_xml_xpath2(xpath_ws *ws, text *xpath_expr_text, xmlDocPtr doc, char *namespa
 	int32		xpath_len;
 	xmlChar    *xpath_expr = NULL;
 
+	/* This workspace may still own the previous evaluation's XPath state. */
+	cleanup_xpath_ws(ws);
+
 	xpath_len = VARSIZE_ANY_EXHDR(xpath_expr_text);
 	if (xpath_len == 0)
+	{
+		cleanup_ws(ws);
 		ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
 				 errmsg("empty XPath expression")));
+	}
 	xpath_expr = ivy_xmlCharStrndup(VARDATA_ANY(xpath_expr_text), xpath_len);
 
 	xmlerrcxt = ivy_xml_parser_init(PG_XML_STRICTNESS_LEGACY);
@@ -412,7 +426,7 @@ rv_newline(text *tv)
 
 	tmp = text_to_cstring(tv);
 	len = strlen(tmp);
-	if (tmp[len-1] == '\n')
+	if (len > 0 && tmp[len-1] == '\n')
 		tmp[len-1] = '\0';
 	ret = cstring_to_text(tmp);
 
@@ -429,7 +443,7 @@ left_trim(char *str)
 	char	*start = str;
 	char	*tmp = str;
 
-	while (isspace(*start)) start++;
+	while (isspace((unsigned char) *start)) start++;
 	while ((*tmp++ = *start++));
 
 	return str;
@@ -442,15 +456,14 @@ left_trim(char *str)
 static char *
 right_trim(char *str)
 {
-	char	*end;
 	size_t	len = strlen(str);
 
 	if(len == 0)
 		return str;
 
-	end = str + strlen(str) - 1;
-	while (isspace(*end)) end--;
-	*(end + 1) = '\0';
+	while (len > 0 && isspace((unsigned char) str[len - 1]))
+		len--;
+	str[len] = '\0';
 
 	return str;
 }
@@ -537,7 +550,8 @@ register_ns_from_csting(xmlXPathContextPtr xpathCtx, char* nsList)
 	f = strchr(nslist, (int)'=');
 	while (f != NULL)
 	{
-		if ((*(f - 1) == ' ') || (*(f + 1) != '"') || (*(f + 2) == ' '))
+		if (f == nslist || (*(f - 1) == ' ') ||
+			(strlen(f) < 3) || (*(f + 1) != '"') || (*(f + 2) == ' '))
 			elog(ERROR, "Invalid namespace");
 		f = strchr(f + 1, (int)'=');
 	}
@@ -553,7 +567,7 @@ register_ns_from_csting(xmlXPathContextPtr xpathCtx, char* nsList)
 		/* get the prefix */
 		start = strchr(tmp.data, (int)':');
 		end = strchr(tmp.data, (int)'=');
-		if (start == NULL || end == NULL || end <= start)
+		if (start == NULL || end == NULL || end <= start + 1)
 			elog(ERROR, "Invalid namespace");
 		/* appendBinaryStringInfo() grows the buffer as needed, avoiding overflow */
 		appendBinaryStringInfo(&prefix, start + 1, end - start - 1);
@@ -782,14 +796,56 @@ ivy_xml_delenode(xmlXPathObjectPtr xpathobj)
 {
 	int			num = 0;
 	int			i;
+	int			depth;
+	int			max_depth = 0;
+	int			cur_depth;
+	xmlNodePtr	cur;
 
 	if (xpathobj->type == XPATH_NODESET)
 	{
+		if (xpathobj->nodesetval == NULL)
+			return;
+
 		num = xpathobj->nodesetval->nodeNr;
+		/* Find the maximum depth so arbitrary nodeset order is safe. */
 		for (i = 0; i < num; i++)
 		{
-			xmlUnlinkNode(xpathobj->nodesetval->nodeTab[i]);
-			xmlFreeNode(xpathobj->nodesetval->nodeTab[i]);
+			cur = xpathobj->nodesetval->nodeTab[i];
+			if (cur == NULL || cur->type == XML_NAMESPACE_DECL)
+				continue;
+
+			depth = 0;
+			while (cur->parent != NULL)
+			{
+				depth++;
+				cur = cur->parent;
+			}
+			if (depth > max_depth)
+				max_depth = depth;
+		}
+
+		for (depth = max_depth; depth >= 0; depth--)
+		{
+			for (i = 0; i < num; i++)
+			{
+				cur = xpathobj->nodesetval->nodeTab[i];
+				if (cur == NULL || cur->type == XML_NAMESPACE_DECL)
+					continue;
+
+				cur_depth = 0;
+				while (cur->parent != NULL)
+				{
+					cur_depth++;
+					cur = cur->parent;
+				}
+				if (cur_depth == depth)
+				{
+					cur = xpathobj->nodesetval->nodeTab[i];
+					xmlUnlinkNode(cur);
+					xmlFreeNode(cur);
+					xpathobj->nodesetval->nodeTab[i] = NULL;
+				}
+			}
 		}
 	}
 }
@@ -1303,7 +1359,7 @@ ivy_deletexml(PG_FUNCTION_ARGS)
 #ifdef USE_LIBXML
 	xmltype    *data = NULL;
 	text	   *xpath_expr_text = NULL;
-	xmltype    *ret = NULL;
+	xmltype    *volatile ret = NULL;
 	xpath_ws	ws;
 	xmlXPathObjectPtr res;
 	Oid collid = PG_GET_COLLATION();
@@ -1321,20 +1377,21 @@ ivy_deletexml(PG_FUNCTION_ARGS)
 	ivy_checkXPath(xpath_expr_text, collid, "Cannot remove document node with xpath ='/'");
 
 	res = ivy_xml_xpath(&ws, xpath_expr_text, data, NULL);
-	if (res->nodesetval && res->nodesetval->nodeTab != NULL)
-		ivy_xml_delenode(res);
+	PG_TRY();
+	{
+		if (res->nodesetval && res->nodesetval->nodeTab != NULL)
+			ivy_xml_delenode(res);
 
-	ret = (xmltype *)ivy_xml_xmlnode2xmltype((xmlNodePtr)ws.doc);
-	ret = (xmltype *)rv_newline((text *)ret);
-
-	/* Begin - BUG#M0000280 */
-	if (ws.xpathcomp)
-		xmlXPathFreeCompExpr(ws.xpathcomp);
-	if (ws.xpathctx)
-		xmlXPathFreeContext(ws.xpathctx);
-	if (ws.doc)
-		xmlFreeDoc(ws.doc);
-	/* End - BUG#M0000280 */
+		ret = (xmltype *)ivy_xml_xmlnode2xmltype((xmlNodePtr)ws.doc);
+		ret = (xmltype *)rv_newline((text *)ret);
+	}
+	PG_CATCH();
+	{
+		cleanup_ws(&ws);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	cleanup_ws(&ws);
 
 	PG_RETURN_XML_P(ret);
 #else
@@ -1350,7 +1407,7 @@ ivy_deletexml2(PG_FUNCTION_ARGS)
 	xmltype    *data = NULL;
 	text	   *xpath_expr_text = NULL;
 	text	   *ns = NULL;
-	xmltype    *ret = NULL;
+	xmltype    *volatile ret = NULL;
 	char	   *cns= NULL;
 	xpath_ws	ws;
 	xmlXPathObjectPtr res;
@@ -1375,20 +1432,21 @@ ivy_deletexml2(PG_FUNCTION_ARGS)
 	}
 
 	res = ivy_xml_xpath(&ws, xpath_expr_text, data, cns);
-	if (res->nodesetval && res->nodesetval->nodeTab != NULL)
-		ivy_xml_delenode(res);
+	PG_TRY();
+	{
+		if (res->nodesetval && res->nodesetval->nodeTab != NULL)
+			ivy_xml_delenode(res);
 
-	ret = (xmltype *)ivy_xml_xmlnode2xmltype((xmlNodePtr)ws.doc);
-	ret = (xmltype *)rv_newline((text *)ret);
-
-	/* Begin - BUG#M0000280 */
-	if (ws.xpathcomp)
-		xmlXPathFreeCompExpr(ws.xpathcomp);
-	if (ws.xpathctx)
-		xmlXPathFreeContext(ws.xpathctx);
-	if (ws.doc)
-		xmlFreeDoc(ws.doc);
-	/* End - BUG#M0000280 */
+		ret = (xmltype *)ivy_xml_xmlnode2xmltype((xmlNodePtr)ws.doc);
+		ret = (xmltype *)rv_newline((text *)ret);
+	}
+	PG_CATCH();
+	{
+		cleanup_ws(&ws);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	cleanup_ws(&ws);
 
 	PG_RETURN_XML_P(ret);
 #else

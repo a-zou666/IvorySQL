@@ -81,6 +81,11 @@ SELECT existsnode(XMLType('<a><b>d</b></a>'), null) from dual;
 
 SELECT existsnode(data, 'soapenv:Envelope/soapenv:Body/web:BBB/typ:EEE', 'xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:typ="http://www.def.com" xmlns:web="http://www.abc.com"') from xmlnstest where id = 1;
 
+-- A namespace declaration without a prefix must raise an error safely.
+SELECT existsnode(XMLType('<a/>'), '/a', '=');
+SELECT existsnode(XMLType('<a/>'), '/a', 'xmlns:="urn:empty-prefix"');
+SELECT existsnode(XMLType('<a/>'), '/a', 'a="');
+
 --
 -- deletexml
 --
@@ -94,6 +99,12 @@ SELECT deletexml(XMLType('<test><value>111</value><value>222</value></test>'),
   '/test/value[2]') from dual;
 
 SELECT deletexml(XMLType('<a><b></b><b></b></a>'), '//b') from dual;
+
+-- Deleting a node and its descendant must remove the descendant first.
+SELECT deletexml(XMLType('<r><a><b/></a></r>'), '/r/a | /r/a/b') from dual;
+
+-- Namespace-axis entries are owned by libxml2's XPath nodeset.
+SELECT deletexml(XMLType('<a xmlns:p="urn:p"/>'), '/a/namespace::*') from dual;
 
 SELECT deletexml(XMLType('<a><b></b><b></b></a>'), '/a') from dual;
 
@@ -134,6 +145,10 @@ SELECT appendchildxml(XMLType('<ers:OPS xmlns:ers="http://www.test.com/schema/er
 -- updatexml
 --
 SELECT updatexml(xmltype('<value>one</value>'), '/value', xmltype('<newvalue>1111</newvalue>')) FROM dual;
+
+-- Repeated XPath evaluation must release the previous result and context.
+SELECT updatexml(XMLType('<r><a>old</a><b>old</b></r>'),
+                 '/r/a/text()', 'newa', '/r/b/text()', 'newb') FROM dual;
 
 SELECT updatexml(b, '/a/b', xmltype('<b>1111</b>')) from inaf where a = 2;
 

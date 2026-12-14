@@ -162,6 +162,14 @@ SELECT existsnode(data, 'soapenv:Envelope/soapenv:Body/web:BBB/typ:EEE', 'xmlns:
           1
 (1 row)
 
+-- A namespace declaration without a prefix must raise an error safely.
+SELECT existsnode(XMLType('<a/>'), '/a', '=');
+ERROR:  Invalid namespace
+SELECT existsnode(XMLType('<a/>'), '/a', 'xmlns:="urn:empty-prefix"');
+ERROR:  Invalid namespace
+SELECT existsnode(XMLType('<a/>'), '/a', 'a="');
+ERROR:  Invalid namespace
+
 --
 -- deletexml
 --
@@ -194,6 +202,20 @@ SELECT deletexml(XMLType('<a><b></b><b></b></a>'), '//b') from dual;
  deletexml 
 -----------
  <a/>
+(1 row)
+
+-- Deleting a node and its descendant must remove the descendant first.
+SELECT deletexml(XMLType('<r><a><b/></a></r>'), '/r/a | /r/a/b') from dual;
+ deletexml 
+-----------
+ <r/>
+(1 row)
+
+-- Namespace-axis entries are owned by libxml2's XPath nodeset.
+SELECT deletexml(XMLType('<a xmlns:p="urn:p"/>'), '/a/namespace::*') from dual;
+      deletexml       
+----------------------
+ <a xmlns:p="urn:p"/>
 (1 row)
 
 SELECT deletexml(XMLType('<a><b></b><b></b></a>'), '/a') from dual;
@@ -334,6 +356,17 @@ SELECT updatexml(xmltype('<value>one</value>'), '/value', xmltype('<newvalue>111
          updatexml         
 ---------------------------
  <newvalue>1111</newvalue>
+(1 row)
+
+-- Repeated XPath evaluation must release the previous result and context.
+SELECT updatexml(XMLType('<r><a>old</a><b>old</b></r>'),
+                 '/r/a/text()', 'newa', '/r/b/text()', 'newb') FROM dual;
+  updatexml  
+-------------
+ <r>        +
+   <a>newa</a>+
+   <b>newb</b>+
+ </r>
 (1 row)
 
 SELECT updatexml(b, '/a/b', xmltype('<b>1111</b>')) from inaf where a = 2;
