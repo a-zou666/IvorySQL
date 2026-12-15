@@ -32,6 +32,7 @@
 #include "fmgr.h"
 #include "varatt.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/formatting.h"
 #include "utils/numeric.h"
 
@@ -49,6 +50,7 @@ PG_FUNCTION_INFO_V1(binary_double_nanvl);
 PG_FUNCTION_INFO_V1(ora_to_binary_float);
 PG_FUNCTION_INFO_V1(ora_to_binary_double);
 
+static void number_bitand_words(Numeric arg, Numeric base, uint32 words[4]);
 static int ora_to_number_hex_width(text *fmt);
 static Numeric ora_to_number_hex(text *value, int width);
 
@@ -135,13 +137,137 @@ ora_to_number_hex(text *value, int width)
 }
 
 
+/*
+ * Oracle BITAND truncates towards zero, then uses signed 128-bit two's
+ * complement integers.  numeric_bitand() rounds to int64 and saturates on
+ * overflow, so it cannot implement either part of that contract.
+ *
+ * Split the absolute integer into base-2^32 words using exact integer
+ * division.  This works without a native 128-bit C integer type and without
+ * involving NUMBER's ordinary division precision.
+ */
+static void
+number_bitand_words(Numeric arg, Numeric base, uint32 words[4])
+{
+	Numeric		value;
+	Numeric		zero = int64_to_numeric(0);
+	bool		negative;
+	int			i;
+
+	value = DatumGetNumeric(DirectFunctionCall2(numeric_trunc,
+											  NumericGetDatum(arg), Int32GetDatum(0)));
+	negative = DatumGetInt32(DirectFunctionCall2(numeric_cmp,
+												 NumericGetDatum(value),
+												 NumericGetDatum(zero))) < 0;
+	if (negative)
+	{
+		Numeric		absvalue;
+
+		absvalue = DatumGetNumeric(DirectFunctionCall1(numeric_uminus,
+													  NumericGetDatum(value)));
+		pfree(value);
+		value = absvalue;
+	}
+
+	for (i = 0; i < 4; i++)
+	{
+		Numeric		word;
+		Numeric		quotient;
+
+		word = DatumGetNumeric(DirectFunctionCall2(numeric_mod,
+													 NumericGetDatum(value),
+													 NumericGetDatum(base)));
+		words[i] = (uint32) DatumGetInt64(DirectFunctionCall1(numeric_int8,
+																	   NumericGetDatum(word)));
+		quotient = DatumGetNumeric(DirectFunctionCall2(numeric_div_trunc,
+														 NumericGetDatum(value),
+														 NumericGetDatum(base)));
+		pfree(word);
+		pfree(value);
+		value = quotient;
+	}
+
+	/* Outside [-2^127, 2^127-1], Oracle leaves the result undefined. */
+	if (DatumGetInt32(DirectFunctionCall2(numeric_cmp,
+												NumericGetDatum(value),
+												NumericGetDatum(zero))) != 0 ||
+		words[3] > (negative ? 0x80000000U : 0x7fffffffU) ||
+		(negative && words[3] == 0x80000000U &&
+		 (words[0] != 0 || words[1] != 0 || words[2] != 0)))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("BITAND argument is out of range")));
+	pfree(value);
+	pfree(zero);
+
+	if (negative)
+	{
+		uint64		carry = 1;
+
+		for (i = 0; i < 4; i++)
+		{
+			uint64		word = (uint64) (~words[i]) + carry;
+
+			words[i] = (uint32) word;
+			carry = word >> 32;
+		}
+	}
+}
+
 Datum
 number_bitand(PG_FUNCTION_ARGS)
 {
 	Numeric		arg1 = PG_GETARG_NUMERIC(0);
 	Numeric		arg2 = PG_GETARG_NUMERIC(1);
+	Numeric		base;
+	Numeric		result;
+	uint32		words1[4];
+	uint32		words2[4];
+	int64		hi;
+	int			i;
 
-	PG_RETURN_NUMERIC(numeric_bitand(arg1, arg2));
+	/* Preserve numeric NaN propagation, but never treat infinity as digits. */
+	if (numeric_is_nan(arg1))
+		PG_RETURN_NUMERIC(arg1);
+	if (numeric_is_nan(arg2))
+		PG_RETURN_NUMERIC(arg2);
+	if (numeric_is_inf(arg1) || numeric_is_inf(arg2))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("BITAND argument is out of range")));
+
+	base = int64_to_numeric(INT64CONST(4294967296));
+	number_bitand_words(arg1, base, words1);
+	number_bitand_words(arg2, base, words2);
+
+	/* Sign-extend the high word, then accumulate the unsigned low words. */
+	hi = words1[3] & words2[3];
+	if (hi > PG_INT32_MAX)
+		hi -= INT64CONST(4294967296);
+	result = int64_to_numeric(hi);
+	for (i = 2; i >= 0; i--)
+	{
+		Numeric		product;
+		Numeric		word;
+		Numeric		next;
+
+		product = DatumGetNumeric(DirectFunctionCall2(numeric_mul,
+														 NumericGetDatum(result),
+														 NumericGetDatum(base)));
+		word = int64_to_numeric(words1[i] & words2[i]);
+		next = DatumGetNumeric(DirectFunctionCall2(numeric_add,
+													NumericGetDatum(product),
+													NumericGetDatum(word)));
+		pfree(result);
+		pfree(product);
+		pfree(word);
+		result = next;
+	}
+	pfree(base);
+	PG_FREE_IF_COPY(arg1, 0);
+	PG_FREE_IF_COPY(arg2, 1);
+
+	PG_RETURN_NUMERIC(result);
 }
 
 /*
